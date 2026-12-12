@@ -1,31 +1,41 @@
 {
-  "policy_name": "Host Defense & Assessment Scope Policy",
+  "policy_name": "Trackurja Security Assessment Scope",
   "scope": {
     "allowed_domains": [
-      "example.com",
-      "test.corp",
-      "localhost",
-      "127.0.0.1",
-      "*.example.com"
+      "trackurja.com",
+      "*.trackurja.com"
     ],
     "allowed_cidrs": [
       "10.0.0.0/8",
-      "192.168.1.0/24"
+      "172.16.0.0/12",
+      "192.168.0.0/16"
     ],
     "allowed_paths": [
-      "./logs",
-      "./artifacts",
-      "./sample_data",
-      "./runs"
+      "D:/AIexperiments/AIenabPTtool/logs",
+      "D:/AIexperiments/AIenabPTtool/artifacts",
+      "D:/AIexperiments/AIenabPTtool/sample_data",
+      "D:/AIexperiments/AIenabPTtool/runs"
     ]
   },
   "execution_limits": {
-    "timeout_seconds": 25,
-    "max_output_chars": 5000
+    "timeout_seconds": 30,
+    "max_output_chars": 8000
   },
   "human_in_the_loop": {
     "sensitive_tools": [
-      "inspect_tls_cert"
+      "inspect_tls_cert",
+      "check_sql_injection",
+      "check_xss",
+      "check_csrf",
+      "check_idor",
+      "check_broken_object_auth",
+      "check_broken_auth",
+      "check_mass_assignment",
+      "check_s3_public_access",
+      "check_metadata_service_exposure",
+      "check_security_groups",
+      "check_cert_expiration",
+      "check_subdomain_enumeration"
     ]
   }
 }

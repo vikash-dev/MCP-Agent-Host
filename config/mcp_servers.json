@@ -30,7 +30,7 @@
       ],
       "cwd": ".",
       "env": {},
-      "enabled": false,
+      "enabled": true,
       "requires_approval": false,
       "tools_require_approval": [
         "check_host_reachability"
@@ -77,6 +77,82 @@
       "enabled": true,
       "requires_approval": false,
       "tools_require_approval": []
+    },
+    "web_vuln_scanner": {
+      "name": "web_vuln_scanner",
+      "description": "Read-only defensive web vulnerability scanner (SQLi, XSS, CSRF, IDOR, Open Redirect, Security Misconfig)",
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "-u",
+        "servers/web_vuln_scanner_mcp.py"
+      ],
+      "cwd": ".",
+      "env": {},
+      "enabled": true,
+      "requires_approval": false,
+      "tools_require_approval": [
+        "check_sql_injection",
+        "check_xss",
+        "check_csrf",
+        "check_idor"
+      ]
+    },
+    "api_security_auditor": {
+      "name": "api_security_auditor",
+      "description": "Read-only API security auditor (BOLA, Broken Auth, Rate Limiting, Data Exposure, Mass Assignment, Injection, Misconfig)",
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "-u",
+        "servers/api_security_auditor_mcp.py"
+      ],
+      "cwd": ".",
+      "env": {},
+      "enabled": true,
+      "requires_approval": false,
+      "tools_require_approval": [
+        "check_broken_object_auth",
+        "check_broken_auth",
+        "check_mass_assignment"
+      ]
+    },
+    "cloud_config_auditor": {
+      "name": "cloud_config_auditor",
+      "description": "Read-only cloud configuration auditor (S3, IAM, Security Groups, Cloud Storage, DNS, K8s, Serverless)",
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "-u",
+        "servers/cloud_config_auditor_mcp.py"
+      ],
+      "cwd": ".",
+      "env": {},
+      "enabled": true,
+      "requires_approval": false,
+      "tools_require_approval": [
+        "check_s3_public_access",
+        "check_metadata_service_exposure",
+        "check_security_groups"
+      ]
+    },
+    "cert_transparency_monitor": {
+      "name": "cert_transparency_monitor",
+      "description": "Read-only Certificate Transparency monitor (CT logs, cert pinning, anomalies, subdomain enum, expiration, CAA, SCT)",
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "-u",
+        "servers/cert_transparency_monitor_mcp.py"
+      ],
+      "cwd": ".",
+      "env": {},
+      "enabled": true,
+      "requires_approval": false,
+      "tools_require_approval": [
+        "check_cert_expiration",
+        "check_subdomain_enumeration"
+      ]
     }
   }
 }

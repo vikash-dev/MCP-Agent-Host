@@ -76,6 +76,7 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
+    auto_approve: bool = False
 
 
 class PdfExtractRequest(BaseModel):
@@ -313,6 +314,14 @@ async def update_policy(req: PolicyUpdateRequest):
     return {"status": "SUCCESS", "policy": agent.guardrails.get_policy_dict()}
 
 
+@app.post("/api/policy/reload")
+async def reload_policy():
+    """Hot-reload policy from config/policy.json without restarting server."""
+    agent = get_agent()
+    agent.guardrails.policy = agent.guardrails._load_policy()
+    return {"status": "SUCCESS", "policy": agent.guardrails.get_policy_dict()}
+
+
 # PDF Import Endpoint
 @app.post("/api/pdf/extract")
 async def extract_pdf(req: PdfExtractRequest):
@@ -346,6 +355,9 @@ async def extract_pdf(req: PdfExtractRequest):
 @app.post("/api/chat")
 async def chat_interaction(req: ChatRequest):
     agent = get_agent()
+
+    # Update guardrails auto_approve setting for this request
+    agent.guardrails.auto_approve = req.auto_approve
 
     if req.session_id and req.session_id != agent.session_id:
         agent.session_id = req.session_id

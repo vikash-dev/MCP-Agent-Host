@@ -372,11 +372,23 @@
 
                     <!-- Right: Live Report HTML Viewer IFrame -->
                     <div class="lg:col-span-2 bg-darkcard border border-darkborder rounded-xl flex flex-col overflow-hidden">
-                        <div class="bg-darkborder/50 px-4 py-2 border-b border-darkborder flex items-center justify-between text-xs text-slate-300">
+                        <div class="bg-darkborder/50 px-4 py-2 border-b border-darkborder flex items-center justify-between text-xs text-slate-300 flex-wrap gap-2">
                             <span>Live Assessment Report Preview</span>
                             <span id="report-view-session" class="font-mono text-cyan-400">session_current</span>
+                            <a id="report-open-link" href="#" target="_blank" class="text-cyan-400 hover:underline text-xs hidden" title="Open in new tab">↗ Open in new tab</a>
                         </div>
-                        <iframe id="report-iframe" class="w-full flex-1 bg-white border-0" src="about:blank"></iframe>
+                        <div class="flex-1 relative min-h-[400px]">
+                            <iframe id="report-iframe" class="w-full h-full bg-white border-0" src="about:blank" onload="onReportIframeLoad()" onerror="onReportIframeError()"></iframe>
+                            <div id="report-iframe-loading" class="absolute inset-0 flex items-center justify-center bg-white/80 text-slate-500 text-sm hidden">
+                                <div class="flex flex-col items-center gap-2">
+                                    <div class="w-6 h-6 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin"></div>
+                                    <span>Loading report...</span>
+                                </div>
+                            </div>
+                            <div id="report-iframe-error" class="absolute inset-0 flex items-center justify-center bg-white/80 text-red-500 text-sm hidden p-4 text-center">
+                                Failed to load report. <a id="report-error-link" href="#" target="_blank" class="underline">Open in new tab</a>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -881,12 +893,30 @@
 
                 // Update Report Iframe
                 const iframe = document.getElementById("report-iframe");
+                const reportLink = document.getElementById("report-open-link");
+                const errorLink = document.getElementById("report-error-link");
+                const reportUrl = `/api/sessions/${currentSessionId}/report/html`;
                 document.getElementById("report-view-session").innerText = currentSessionId;
-                iframe.src = `/api/sessions/${currentSessionId}/report/html`;
+                reportLink.href = reportUrl;
+                reportLink.classList.remove("hidden");
+                errorLink.href = reportUrl;
+                iframe.src = reportUrl;
 
             } catch (e) {
                 console.error("Failed to load evidence:", e);
             }
+        }
+
+        function onReportIframeLoad() {
+            document.getElementById("report-iframe-loading").classList.add("hidden");
+            document.getElementById("report-iframe-error").classList.add("hidden");
+            document.getElementById("report-iframe").classList.remove("hidden");
+        }
+
+        function onReportIframeError() {
+            document.getElementById("report-iframe-loading").classList.add("hidden");
+            document.getElementById("report-iframe").classList.add("hidden");
+            document.getElementById("report-iframe-error").classList.remove("hidden");
         }
 
         async function generateActiveReport() {
@@ -902,7 +932,15 @@
         }
 
         function openActiveReportHtml() {
-            window.open(`/api/sessions/${currentSessionId}/report/html`, '_blank');
+            // Use link click to avoid popup blockers
+            const url = `/api/sessions/${currentSessionId}/report/html`;
+            const a = document.createElement('a');
+            a.href = url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
         }
 
         function downloadActiveReportMarkdown() {
