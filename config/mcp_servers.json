@@ -30,9 +30,11 @@
       ],
       "cwd": ".",
       "env": {},
-      "enabled": true,
-      "requires_approval": true,
-      "tools_require_approval": []
+      "enabled": false,
+      "requires_approval": false,
+      "tools_require_approval": [
+        "check_host_reachability"
+      ]
     },
     "remote_audit_feed": {
       "name": "remote_audit_feed",

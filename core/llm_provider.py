@@ -401,15 +401,21 @@ class ModelSwitcher:
         provider_name = model_cfg.get("provider", "mock")
         providers = self.config_data.get("providers", {})
         provider_cfg = providers.get(provider_name, {})
+        # Dispatch on the provider's declared type, so a provider can have any name
+        # (e.g. "nvidia") and still use an existing client implementation.
+        provider_type = provider_cfg.get("type", provider_name)
 
-        if provider_name == "ollama":
+        if provider_type == "ollama":
             client = OllamaClient(model_name=model_key, config=model_cfg, provider_config=provider_cfg)
-        elif provider_name in ["openai", "custom_openai", "openai_compatible"]:
+        elif provider_type in ["openai", "custom_openai", "openai_compatible"]:
             client = OpenAICompatibleClient(model_name=model_key, config=model_cfg, provider_config=provider_cfg)
-        elif provider_name == "mock":
+        elif provider_type == "mock":
             client = MockSecurityAgentClient(model_name=model_key, config=model_cfg)
         else:
-            raise ValueError(f"Unknown LLM provider type '{provider_name}' for model '{model_key}'")
+            raise ValueError(
+                f"Unknown LLM provider type '{provider_type}' (provider '{provider_name}') "
+                f"for model '{model_key}'"
+            )
 
         self.active_model_name = model_key
         self.active_client = client
@@ -427,6 +433,35 @@ class ModelSwitcher:
             json.dump(self.config_data, f, indent=2)
 
         return f"Successfully switched active LLM to '{self.active_model_name}' (MCP connections preserved)."
+
+    def remove_model(self, model_name: str) -> str:
+        """
+        Removes a registered model from config/models.json.
+        Refuses to remove the active model so the host cannot start without one.
+        """
+        models = self.config_data.get("models", {})
+        model_key = model_name
+        if model_key not in models:
+            matching = [k for k in models.keys() if model_name.lower() in k.lower()]
+            if matching:
+                model_key = matching[0]
+            else:
+                raise ValueError(
+                    f"Model '{model_name}' is not registered in config/models.json. "
+                    f"Available models: {list(models.keys())}"
+                )
+
+        if model_key == self.active_model_name:
+            raise ValueError(
+                f"Model '{model_key}' is the active model. Switch to another model before you remove it."
+            )
+
+        del models[model_key]
+        self.config_data["models"] = models
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self.config_data, f, indent=2)
+
+        return f"Removed model '{model_key}' from config/models.json."
 
     def list_models(self) -> List[Dict[str, Any]]:
         """Returns all configured models with metadata and active state."""

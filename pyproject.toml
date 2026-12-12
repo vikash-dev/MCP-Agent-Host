@@ -21,6 +21,7 @@ dependencies = [
     "mcp>=1.2.0",
     "fastapi>=0.110.0",
     "uvicorn>=0.30.0",
+    "markdown-it-py>=3.0.0",
 ]
 
 [project.optional-dependencies]
@@ -31,6 +32,10 @@ dev = [
 
 [project.scripts]
 mcp-host = "main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "servers*", "ui*", "tests*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

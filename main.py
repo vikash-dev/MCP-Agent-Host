@@ -3,7 +3,7 @@
 MCP Agent Host - Main CLI Entry Point
 -------------------------------------
 Launch the modular MCP agent host with dynamic model switching,
-plug-and-play MCP server registration, scope guardrails, evidence persistence,
+plug-and-play MCP server registration, evidence persistence,
 and grounded report generation.
 """
 
@@ -20,8 +20,8 @@ async def main_async(args: argparse.Namespace) -> None:
     agent = AgentHost(
         config_dir=args.config_dir,
         active_model=args.model,
-        auto_approve=args.auto_approve,
-        session_id=args.session_id
+        session_id=args.session_id,
+        auto_approve=args.auto_approve
     )
 
     try:
@@ -86,11 +86,6 @@ def main() -> None:
         help="Single prompt or task to run non-interactively"
     )
     parser.add_argument(
-        "--auto-approve",
-        action="store_true",
-        help="Automatically approve Human-in-the-Loop (HITL) tool prompts (useful for headless testing)"
-    )
-    parser.add_argument(
         "--report",
         action="store_true",
         help="Automatically compile Markdown and HTML reports after non-interactive query"
@@ -105,6 +100,11 @@ def main() -> None:
         "--demo",
         action="store_true",
         help="Run an automated end-to-end assessment demo and generate reports"
+    )
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Automatically approve Human-in-the-Loop (HITL) prompts without operator interaction"
     )
     parser.add_argument(
         "--ui",

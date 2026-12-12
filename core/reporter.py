@@ -58,8 +58,8 @@ class ReportGenerator:
             )
         )
         md_lines.append(
-            f"An automated defensive assessment was performed utilizing modular MCP tooling governed by host safety policies. "
-            f"During this session, **{len(invocations)}** tool invocations were executed across authorized targets. "
+            f"An automated defensive assessment was performed utilizing modular MCP tooling. "
+            f"During this session, **{len(invocations)}** tool invocations were executed. "
             f"A total of **{total_findings}** finding(s) were identified with an overall risk rating of **{overall_risk}**.\n"
         )
         md_lines.append("### Risk Breakdown")
@@ -71,16 +71,9 @@ class ReportGenerator:
         md_lines.append(f"| 🟢 Low | {sev_counts['LOW']} |")
         md_lines.append(f"| ℹ️ Informational | {sev_counts['INFORMATIONAL']} |\n")
 
-        # 2. Scope & Assessment Details
+        # 2. Assessment Scope & Guardrail Policy
         md_lines.append("## 2. Assessment Scope & Guardrail Policy")
-        scope = session.get("target_scope", [])
-        if scope:
-            md_lines.append("Authorized Target Scope Allowlist:")
-            for s in scope:
-                md_lines.append(f"- `{s}`")
-        else:
-            md_lines.append("Authorized Target Scope: Configured per `config/policy.json` allowlist rules.")
-        md_lines.append(f"\n- **Execution Safety Gates:** Active (Timeout limit, context truncation, HITL approvals)")
+        md_lines.append(f"- **Execution Mode:** Direct MCP tool orchestration (unrestricted)")
         md_lines.append(f"- **Evidence Storage:** SQLite database + raw artifacts in `runs/{session_id}/artifacts/`\n")
 
         # 3. Findings Table
@@ -337,7 +330,7 @@ class ReportGenerator:
         <div class="card">
             <h2>1. Executive Summary</h2>
             <p>
-                An automated security assessment was executed under the host safety policy.
+                An automated security assessment was executed using modular MCP tool servers.
                 A total of <strong>{len(invocations)}</strong> tool execution cycles were recorded in the Evidence Store.
                 The assessment discovered <strong>{len(findings)}</strong> security finding(s).
             </p>
@@ -365,15 +358,13 @@ class ReportGenerator:
             </div>
         </div>
 
-        <!-- Scope & Guardrails -->
+        <!-- Assessment Overview -->
         <div class="card">
-            <h2>2. Target Scope & Guardrails Policy</h2>
-            <p><strong>Safety Governance:</strong> Enforced via central <code>config/policy.json</code>.</p>
+            <h2>2. Assessment Overview</h2>
+            <p><strong>Execution Mode:</strong> Direct MCP Tool Orchestration (Unrestricted).</p>
             <ul>
-                <li><strong>Target Allowlists:</strong> Domain allowlist, CIDR block validation, and path traversal boundary checks.</li>
-                <li><strong>Execution Timeouts:</strong> Configured tool execution limits with graceful abort.</li>
-                <li><strong>Output Truncation:</strong> LLM prompt context window overflow protection.</li>
-                <li><strong>Human-in-the-Loop (HITL):</strong> Explicit operator confirmation gates for sensitive inspection operations.</li>
+                <li><strong>Tool Routing:</strong> Dynamic discovery and JSON-RPC execution across active stdio and SSE/HTTP MCP servers.</li>
+                <li><strong>Evidence Capture:</strong> All raw tool outputs and structured findings persisted in SQLite and session artifact files.</li>
             </ul>
         </div>
 

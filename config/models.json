@@ -1,5 +1,5 @@
 {
-  "active_model": "ollama/qwen2.5:3b",
+  "active_model": "mock/security-agent",
   "providers": {
     "ollama": {
       "type": "ollama",
@@ -18,6 +18,12 @@
       "base_url": "http://localhost:8000/v1",
       "api_key": "${LOCAL_API_KEY:-token}",
       "description": "Custom OpenAI-compatible endpoint (vLLM, LMStudio, LocalAI)"
+    },
+    "nvidia": {
+      "type": "openai_compatible",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key": "${NVIDIA_API_KEY}",
+      "description": "NVIDIA NIM API endpoint"
     },
     "mock": {
       "type": "mock",
@@ -104,6 +110,14 @@
       "max_tokens": 4096,
       "context_window": 32768,
       "description": "Test model registration"
+    },
+    "nvidia/nemotron3ultra": {
+      "provider": "nvidia",
+      "model_name": "nvidia/nemotron-3-ultra-550b-a55b",
+      "temperature": 0.6,
+      "max_tokens": 16384,
+      "context_window": 131072,
+      "description": "NVIDIA Nemotron 3 Ultra via NVIDIA NIM"
     }
   }
 }

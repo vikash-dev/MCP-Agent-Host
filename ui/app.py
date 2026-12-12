@@ -5,15 +5,15 @@ Provides a modern REST API and interactive Web Dashboard for:
   - Agent Chat with live tool invocation breakdown
   - Dynamic runtime Model Switching (Ollama, OpenAI, Mock)
   - Plug-and-Play MCP Server Management (one-click toggle & registration)
-  - Target Scope & Guardrail Policy Configuration
-  - Human-in-the-Loop (HITL) Operator Approval Controls
   - Evidence Store Browser & Grounded Report Viewer (Markdown/HTML)
 """
 
 import os
 import sys
+import io
 import json
 import time
+import base64
 import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -25,7 +25,6 @@ from pydantic import BaseModel, Field
 
 from core.agent import AgentHost
 from core.evidence_store import EvidenceStore
-from core.guardrails import GuardrailsMiddleware
 from core.mcp_manager import MCPManager
 from core.llm_provider import ModelSwitcher
 from core.reporter import ReportGenerator
@@ -33,17 +32,12 @@ from core.reporter import ReportGenerator
 
 # Global State
 agent_host: Optional[AgentHost] = None
-pending_hitl_approvals: Dict[str, asyncio.Event] = {}
-hitl_results: Dict[str, bool] = {}
 
 
 def get_agent() -> AgentHost:
     global agent_host
     if agent_host is None:
-        agent_host = AgentHost(
-            config_dir="config",
-            auto_approve=True  # Can be toggled per request or via UI
-        )
+        agent_host = AgentHost(config_dir="config")
     return agent_host
 
 
@@ -81,8 +75,16 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     message: str
-    auto_approve: bool = True
     session_id: Optional[str] = None
+
+
+class PdfExtractRequest(BaseModel):
+    filename: str = "document.pdf"
+    data: str  # base64-encoded PDF bytes
+
+
+# Longest PDF text sent to the model, to protect the context window.
+MAX_PDF_CHARS = 20000
 
 
 class ModelSwitchRequest(BaseModel):
@@ -113,22 +115,21 @@ class AddServerRequest(BaseModel):
     url: str = ""
     cwd: str = "."
     enabled: bool = True
-    requires_approval: bool = False
-    tools_require_approval: List[str] = Field(default_factory=list)
 
 
 class PolicyUpdateRequest(BaseModel):
-    allowed_domains: List[str]
-    allowed_cidrs: List[str]
-    allowed_paths: List[str]
-    timeout_seconds: int = 30
-    max_output_chars: int = 4000
-    sensitive_tools: List[str] = Field(default_factory=list)
-
-
-class HITLResponseRequest(BaseModel):
-    approval_id: str
-    approved: bool
+    # Support both nested and flat structures for backward compatibility
+    scope: Optional[Dict[str, List[str]]] = None
+    execution_limits: Optional[Dict[str, int]] = None
+    human_in_the_loop: Optional[Dict[str, List[str]]] = None
+    
+    # Flat structure fields (as used in tests)
+    allowed_domains: Optional[List[str]] = None
+    allowed_cidrs: Optional[List[str]] = None
+    allowed_paths: Optional[List[str]] = None
+    timeout_seconds: Optional[int] = None
+    max_output_chars: Optional[int] = None
+    sensitive_tools: Optional[List[str]] = None
 
 
 # ============================================================================
@@ -149,12 +150,7 @@ async def get_system_status():
         "servers_total": len(servers),
         "servers_connected": len(connected_servers),
         "tools_count": len(tools),
-        "policy": {
-            "allowed_domains": agent.guardrails.allowed_domains,
-            "allowed_cidrs": agent.guardrails.allowed_cidrs,
-            "timeout_seconds": agent.guardrails.timeout_seconds,
-            "max_output_chars": agent.guardrails.max_output_chars
-        }
+        "policy": agent.guardrails.get_policy_dict()
     }
 
 
@@ -209,6 +205,16 @@ async def add_model(req: AddModelRequest):
     return {"status": "SUCCESS", "message": f"Model '{req.model_key}' registered successfully."}
 
 
+@app.delete("/api/models/{model_key:path}")
+async def remove_model(model_key: str):
+    agent = get_agent()
+    try:
+        msg = agent.model_switcher.remove_model(model_key)
+        return {"status": "SUCCESS", "message": msg, "active_model": agent.model_switcher.active_model_name}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 # Servers Endpoints
 @app.get("/api/servers")
 async def list_servers():
@@ -251,9 +257,7 @@ async def add_server(req: AddServerRequest):
         "args": req.args,
         "url": req.url,
         "cwd": req.cwd,
-        "enabled": req.enabled,
-        "requires_approval": req.requires_approval,
-        "tools_require_approval": req.tools_require_approval
+        "enabled": req.enabled
     }
     agent.mcp_manager.server_configs[req.name] = srv_dict
     agent.mcp_manager.save_config()
@@ -275,41 +279,73 @@ async def list_tools():
 @app.get("/api/policy")
 async def get_policy():
     agent = get_agent()
-    return agent.guardrails.policy
+    return agent.guardrails.get_policy_dict()
 
 
 @app.post("/api/policy")
 async def update_policy(req: PolicyUpdateRequest):
     agent = get_agent()
-    new_policy = {
-        "policy_name": agent.guardrails.policy.get("policy_name", "Host Safety Policy"),
-        "version": agent.guardrails.policy.get("version", "1.0.0"),
-        "scope": {
-            "allowed_domains": req.allowed_domains,
-            "allowed_cidrs": req.allowed_cidrs,
-            "allowed_paths": req.allowed_paths
-        },
-        "execution_limits": {
-            "timeout_seconds": req.timeout_seconds,
-            "max_output_chars": req.max_output_chars
-        },
-        "human_in_the_loop": {
-            "default_requires_approval": agent.guardrails.policy.get("human_in_the_loop", {}).get("default_requires_approval", False),
-            "sensitive_tools": req.sensitive_tools
-        }
-    }
-    agent.guardrails.policy = new_policy
-    with open(agent.guardrails.policy_path, "w", encoding="utf-8") as f:
-        json.dump(new_policy, f, indent=2)
+    current_policy = agent.guardrails.get_policy_dict()
 
-    return {"status": "SUCCESS", "policy": new_policy}
+    # Handle nested structure (scope, execution_limits, human_in_the_loop)
+    if req.scope:
+        current_policy["scope"].update(req.scope)
+    if req.execution_limits:
+        current_policy["execution_limits"].update(req.execution_limits)
+    if req.human_in_the_loop:
+        current_policy["human_in_the_loop"].update(req.human_in_the_loop)
+
+    # Handle flat structure (allowed_domains, allowed_cidrs, allowed_paths, timeout_seconds, max_output_chars, sensitive_tools)
+    if req.allowed_domains is not None:
+        current_policy["scope"]["allowed_domains"] = req.allowed_domains
+    if req.allowed_cidrs is not None:
+        current_policy["scope"]["allowed_cidrs"] = req.allowed_cidrs
+    if req.allowed_paths is not None:
+        current_policy["scope"]["allowed_paths"] = req.allowed_paths
+    if req.timeout_seconds is not None:
+        current_policy["execution_limits"]["timeout_seconds"] = req.timeout_seconds
+    if req.max_output_chars is not None:
+        current_policy["execution_limits"]["max_output_chars"] = req.max_output_chars
+    if req.sensitive_tools is not None:
+        current_policy["human_in_the_loop"]["sensitive_tools"] = req.sensitive_tools
+
+    agent.guardrails.save_policy(current_policy)
+    return {"status": "SUCCESS", "policy": agent.guardrails.get_policy_dict()}
+
+
+# PDF Import Endpoint
+@app.post("/api/pdf/extract")
+async def extract_pdf(req: PdfExtractRequest):
+    """Extracts plain text from an uploaded PDF so it can be sent with a chat message."""
+    from pypdf import PdfReader
+
+    try:
+        raw = base64.b64decode(req.data, validate=True)
+        reader = PdfReader(io.BytesIO(raw))
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read this PDF: {e}")
+
+    text = "\n\n".join(pages).strip()
+    if not text:
+        raise HTTPException(
+            status_code=400,
+            detail="No text found in this PDF. It may contain scanned images only.",
+        )
+
+    return {
+        "filename": req.filename,
+        "pages": len(pages),
+        "chars": len(text),
+        "truncated": len(text) > MAX_PDF_CHARS,
+        "text": text[:MAX_PDF_CHARS],
+    }
 
 
 # Chat Endpoint
 @app.post("/api/chat")
 async def chat_interaction(req: ChatRequest):
     agent = get_agent()
-    agent.guardrails.auto_approve = req.auto_approve
 
     if req.session_id and req.session_id != agent.session_id:
         agent.session_id = req.session_id

@@ -326,7 +326,6 @@ class MCPManager:
                 "enabled": cfg.get("enabled", False),
                 "connected": is_connected,
                 "tool_count": tool_count,
-                "requires_approval": cfg.get("requires_approval", False),
                 "description": cfg.get("description", "")
             })
         return results

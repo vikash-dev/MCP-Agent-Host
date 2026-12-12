@@ -1,252 +1,306 @@
 """
-Guardrails & Policy Middleware
-------------------------------
-Enforces target scope allowlists (domains, CIDRs, file paths), execution timeouts,
-output truncation context limits, and Human-in-the-Loop (HITL) operator approvals.
+Guardrails Middleware
+---------------------
+Enforces safety boundaries for MCP tool execution:
+- Domain & CIDR allowlist checking
+- Path traversal protection
+- Human-in-the-Loop (HITL) operator approvals
+- Context window output truncation
+- Execution timeouts
 """
 
 import os
 import json
-import fnmatch
 import ipaddress
-import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import asyncio
+import socket
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+from dataclasses import dataclass
+from pathlib import Path
 
 
-class PolicyViolationError(Exception):
-    """Raised when a tool call violates security or scope policy."""
+@dataclass
+class Policy:
+    """Policy configuration loaded from config/policy.json"""
+    allowed_domains: List[str]
+    allowed_cidrs: List[ipaddress.IPv4Network]
+    allowed_paths: List[Path]
+    timeout_seconds: int
+    max_output_chars: int
+    sensitive_tools: List[str]
+
+
+class ScopeViolationError(Exception):
+    """Raised when a tool argument violates scope policy."""
     pass
 
 
-class ScopeViolationError(PolicyViolationError):
-    """Raised when a target domain, IP, or path is outside authorized scope."""
-    pass
-
-
-class HITLRejectionError(PolicyViolationError):
-    """Raised when a human operator rejects execution of a sensitive tool."""
+class HITLRejectionError(Exception):
+    """Raised when operator rejects a HITL prompt."""
     pass
 
 
 class GuardrailsMiddleware:
-    def __init__(
-        self,
-        policy_path: str = "config/policy.json",
-        auto_approve: bool = False,
-        hitl_callback: Optional[Callable[[str, Dict[str, Any]], bool]] = None
-    ):
+    """
+    Middleware that intercepts tool calls and enforces policy.
+    """
+
+    def __init__(self, policy_path: str = "config/policy.json", auto_approve: bool = False):
         self.policy_path = os.path.abspath(policy_path)
         self.auto_approve = auto_approve
-        self.hitl_callback = hitl_callback
         self.policy = self._load_policy()
 
-    def _load_policy(self) -> Dict[str, Any]:
-        """Loads and parses the policy configuration file."""
+    def _load_policy(self) -> Policy:
+        """Load and parse policy configuration."""
         if not os.path.exists(self.policy_path):
-            return {
-                "scope": {"allowed_domains": ["*"], "allowed_cidrs": [], "allowed_paths": ["."]},
-                "execution_limits": {"timeout_seconds": 30, "max_output_chars": 4000},
-                "human_in_the_loop": {"default_requires_approval": False, "sensitive_tools": []}
-            }
+            # Return permissive defaults if no policy file exists
+            return Policy(
+                allowed_domains=["*"],
+                allowed_cidrs=[],
+                allowed_paths=[Path(".").resolve()],
+                timeout_seconds=30,
+                max_output_chars=4000,
+                sensitive_tools=[]
+            )
 
         with open(self.policy_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
 
-    @property
-    def timeout_seconds(self) -> int:
-        return self.policy.get("execution_limits", {}).get("timeout_seconds", 30)
+        scope = data.get("scope", {})
+        execution = data.get("execution_limits", {})
+        hitl = data.get("human_in_the_loop", {})
 
-    @property
-    def max_output_chars(self) -> int:
-        return self.policy.get("execution_limits", {}).get("max_output_chars", 4000)
-
-    @property
-    def allowed_domains(self) -> List[str]:
-        return self.policy.get("scope", {}).get("allowed_domains", [])
-
-    @property
-    def allowed_cidrs(self) -> List[str]:
-        return self.policy.get("scope", {}).get("allowed_cidrs", [])
-
-    @property
-    def allowed_paths(self) -> List[str]:
-        return self.policy.get("scope", {}).get("allowed_paths", [])
-
-    @property
-    def sensitive_tools(self) -> List[str]:
-        return self.policy.get("human_in_the_loop", {}).get("sensitive_tools", [])
-
-    # =========================================================================
-    # Scope Checking
-    # =========================================================================
-
-    def is_domain_allowed(self, target: str) -> bool:
-        """Checks if a domain or hostname is in the allowed scope."""
-        target = target.lower().strip()
-        # Strip port if present
-        if ":" in target:
-            target = target.split(":")[0]
-
-        for pattern in self.allowed_domains:
-            pattern = pattern.lower().strip()
-            if pattern == "*":
-                return True
-            if pattern.startswith("*."):
-                root = pattern[2:]
-                if target == root or target.endswith("." + root):
-                    return True
-            elif fnmatch.fnmatch(target, pattern):
-                return True
-            elif target == pattern:
-                return True
-        return False
-
-    def is_ip_allowed(self, ip_str: str) -> bool:
-        """Checks if an IP address belongs to an authorized CIDR."""
-        try:
-            ip = ipaddress.ip_address(ip_str.strip())
-            for cidr_str in self.allowed_cidrs:
-                network = ipaddress.ip_network(cidr_str.strip(), strict=False)
-                if ip in network:
-                    return True
-        except ValueError:
-            pass
-        return False
-
-    def is_path_allowed(self, file_path: str) -> bool:
-        """Checks if a local path is within allowed directories."""
-        canonical_target = os.path.abspath(file_path)
-        for allowed in self.allowed_paths:
-            canonical_allowed = os.path.abspath(allowed)
+        # Parse CIDR networks
+        cidr_networks = []
+        for cidr in scope.get("allowed_cidrs", []):
             try:
-                # Check if canonical_target is subpath of canonical_allowed
-                common = os.path.commonpath([canonical_target, canonical_allowed])
-                if common == canonical_allowed:
-                    return True
+                cidr_networks.append(ipaddress.ip_network(cidr, strict=False))
             except ValueError:
-                # Different drive letters on Windows
-                continue
-        return False
+                pass
 
-    def validate_scope(self, tool_name: str, arguments: Dict[str, Any]) -> None:
+        # Resolve allowed paths
+        allowed_paths = []
+        for p in scope.get("allowed_paths", []):
+            allowed_paths.append(Path(p).resolve())
+
+        return Policy(
+            allowed_domains=scope.get("allowed_domains", ["*"]),
+            allowed_cidrs=cidr_networks,
+            allowed_paths=allowed_paths,
+            timeout_seconds=execution.get("timeout_seconds", 30),
+            max_output_chars=execution.get("max_output_chars", 4000),
+            sensitive_tools=hitl.get("sensitive_tools", [])
+        )
+
+    def save_policy(self, policy_data: Dict[str, Any]) -> None:
+        """Persist policy changes to config/policy.json."""
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(policy_data, f, indent=2)
+        self.policy = self._load_policy()
+
+    def check_domain_scope(self, domain: str) -> Tuple[bool, str]:
         """
-        Validates all tool arguments against authorized target scope.
-        Inspects URLs, hostnames, IPs, and local filesystem paths.
+        Check if a domain/hostname is within allowed scope.
+        Returns (allowed, matched_rule).
+        """
+        if not domain:
+            return False, "empty domain"
+
+        # Normalize domain
+        domain = domain.lower().strip()
+
+        # Wildcard "*" allows all
+        if "*" in self.policy.allowed_domains:
+            return True, "wildcard allow-all"
+
+        # Exact match
+        if domain in self.policy.allowed_domains:
+            return True, f"exact match: {domain}"
+
+        # Wildcard subdomain match (e.g., *.example.com)
+        for rule in self.policy.allowed_domains:
+            if rule.startswith("*.") and domain.endswith(rule[1:]):
+                return True, f"wildcard subdomain: {rule}"
+
+        return False, f"domain '{domain}' not in allowed list"
+
+    def check_cidr_scope(self, ip_str: str) -> Tuple[bool, str]:
+        """
+        Check if an IP address is within allowed CIDR ranges.
+        Returns (allowed, matched_rule).
+        """
+        if not ip_str:
+            return False, "empty IP"
+
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, f"invalid IP address: {ip_str}"
+
+        for network in self.policy.allowed_cidrs:
+            if ip in network:
+                return True, f"CIDR match: {network}"
+
+        return False, f"IP '{ip_str}' not in allowed CIDRs"
+
+    def check_path_scope(self, file_path: str) -> Tuple[bool, str]:
+        """
+        Check if a file path is within allowed directories (prevents path traversal).
+        Returns (allowed, matched_rule).
+        """
+        if not file_path:
+            return False, "empty path"
+
+        try:
+            requested = Path(file_path).resolve()
+        except Exception as e:
+            return False, f"invalid path: {e}"
+
+        for allowed in self.policy.allowed_paths:
+            try:
+                requested.relative_to(allowed)
+                return True, f"path within allowed: {allowed}"
+            except ValueError:
+                continue
+
+        return False, f"path '{file_path}' outside allowed directories"
+
+    def extract_host_from_url(self, url: str) -> Optional[str]:
+        """Extract hostname from a URL."""
+        try:
+            if not url.startswith(("http://", "https://")):
+                url = "https://" + url
+            parsed = urlparse(url)
+            return parsed.hostname
+        except Exception:
+            return None
+
+    def check_tool_arguments(self, tool_name: str, arguments: Dict[str, Any]) -> None:
+        """
+        Validate tool arguments against scope policy.
+        Raises ScopeViolationError if any argument is out of scope.
         """
         for key, value in arguments.items():
             if not isinstance(value, str):
                 continue
 
-            val = value.strip()
+            # Check URLs and hostnames
+            if key in ("target_url", "url", "hostname", "domain", "target"):
+                if key == "target_url" or key == "url":
+                    host = self.extract_host_from_url(value)
+                    if host:
+                        allowed, rule = self.check_domain_scope(host)
+                        if not allowed:
+                            raise ScopeViolationError(
+                                f"Argument '{key}' value '{value}' violates scope: {rule}"
+                            )
+                        # Also check IP if it's an IP address
+                        try:
+                            ipaddress.ip_address(host)
+                            allowed_ip, rule_ip = self.check_cidr_scope(host)
+                            if not allowed_ip:
+                                raise ScopeViolationError(
+                                    f"Argument '{key}' IP '{host}' violates CIDR scope: {rule_ip}"
+                                )
+                        except ValueError:
+                            pass  # Not an IP, that's fine
+                else:
+                    # Direct domain/hostname/IP check
+                    try:
+                        ipaddress.ip_address(value)
+                        allowed, rule = self.check_cidr_scope(value)
+                        if not allowed:
+                            raise ScopeViolationError(
+                                f"Argument '{key}' IP '{value}' violates CIDR scope: {rule}"
+                            )
+                    except ValueError:
+                        # Not an IP, treat as domain
+                        allowed, rule = self.check_domain_scope(value)
+                        if not allowed:
+                            raise ScopeViolationError(
+                                f"Argument '{key}' domain '{value}' violates scope: {rule}"
+                            )
 
-            # Check for URL parameters
-            if val.startswith(("http://", "https://")):
-                parsed = urllib.parse.urlparse(val)
-                hostname = parsed.hostname or ""
-                if not hostname:
-                    raise ScopeViolationError(f"Argument '{key}' contains an unparseable URL target: '{val}'")
-
-                # Verify domain or IP
-                allowed = self.is_domain_allowed(hostname) or self.is_ip_allowed(hostname)
+            # Check file paths
+            elif key in ("log_path", "file_path", "path", "capture_file"):
+                allowed, rule = self.check_path_scope(value)
                 if not allowed:
                     raise ScopeViolationError(
-                        f"Target host '{hostname}' (from '{key}') is NOT in the authorized scope allowlist. "
-                        f"Allowed domains: {self.allowed_domains}, Allowed CIDRs: {self.allowed_cidrs}"
+                        f"Argument '{key}' path '{value}' violates path scope: {rule}"
                     )
 
-            # Check for standalone domain or hostname targets
-            elif key in ["hostname", "target", "target_url", "host", "domain"]:
-                allowed = self.is_domain_allowed(val) or self.is_ip_allowed(val)
-                if not allowed:
-                    raise ScopeViolationError(
-                        f"Target '{val}' (from '{key}') is NOT in the authorized scope allowlist. "
-                        f"Allowed domains: {self.allowed_domains}, Allowed CIDRs: {self.allowed_cidrs}"
-                    )
+    def requires_hitl_approval(self, tool_name: str) -> bool:
+        """Check if a tool requires Human-in-the-Loop approval."""
+        return tool_name in self.policy.sensitive_tools
 
-            # Check for file path targets
-            elif key in ["log_path", "file_path", "path", "dir_path"] or ("/" in val or "\\" in val):
-                # Verify that path is allowed
-                if not self.is_path_allowed(val):
-                    raise ScopeViolationError(
-                        f"Path '{val}' (from '{key}') is outside the authorized paths allowlist. "
-                        f"Authorized paths: {self.allowed_paths}"
-                    )
-
-    # =========================================================================
-    # Human-in-the-Loop (HITL) Check
-    # =========================================================================
-
-    def check_hitl_approval(
-        self,
-        tool_name: str,
-        arguments: Dict[str, Any],
-        server_config: Dict[str, Any]
-    ) -> None:
+    async def request_hitl_approval(self, tool_name: str, server_name: str, arguments: Dict[str, Any]) -> bool:
         """
-        Verifies operator approval for sensitive tools or servers flagged for HITL.
+        Request operator approval for a sensitive tool execution.
+        Returns True if approved, raises HITLRejectionError if rejected.
         """
-        # Determine if approval is required
-        server_requires_approval = server_config.get("requires_approval", False)
-        server_tools_approval = server_config.get("tools_require_approval", [])
-        tool_in_server_list = tool_name in server_tools_approval or tool_name.split("__")[-1] in server_tools_approval
-        tool_in_policy_list = tool_name in self.sensitive_tools or tool_name.split("__")[-1] in self.sensitive_tools
-        default_policy_approval = self.policy.get("human_in_the_loop", {}).get("default_requires_approval", False)
-
-        needs_approval = (
-            server_requires_approval or
-            tool_in_server_list or
-            tool_in_policy_list or
-            default_policy_approval
-        )
-
-        if not needs_approval:
-            return
-
         if self.auto_approve:
-            return
+            return True
 
-        # Use custom callback if provided
-        if self.hitl_callback is not None:
-            approved = self.hitl_callback(tool_name, arguments)
-            if not approved:
-                raise HITLRejectionError(f"Tool '{tool_name}' rejected by operator via HITL callback.")
-            return
-
-        # Fallback to interactive console prompt
-        print("\n" + "=" * 65)
+        # In CLI mode, prompt on stdin
+        # In web UI mode, this would be handled via API callback
+        print("\n" + "=" * 63)
         print("  ⚠️  HUMAN-IN-THE-LOOP (HITL) OPERATOR APPROVAL REQUIRED")
-        print("=" * 65)
+        print("=" * 63)
         print(f"  Tool Name : {tool_name}")
-        print(f"  Server    : {server_config.get('name', 'unknown')}")
+        print(f"  Server    : {server_name}")
         print(f"  Arguments : {json.dumps(arguments, indent=2)}")
-        print("=" * 65)
+        print("=" * 63)
 
         try:
-            choice = input("  Proceed with execution? [y/N]: ").strip().lower()
-            if choice not in ["y", "yes"]:
-                raise HITLRejectionError(f"Operator rejected execution of tool '{tool_name}'.")
-        except (EOFError, OSError):
-            raise HITLRejectionError(f"No interactive input available to approve sensitive tool '{tool_name}'.")
+            response = input("  Proceed with execution? [y/N]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            response = "n"
 
-    # =========================================================================
-    # Output Truncation
-    # =========================================================================
+        if response != "y":
+            raise HITLRejectionError(f"Operator rejected execution of '{tool_name}'")
 
-    def truncate_output(self, raw_output: str, artifact_path: Optional[str] = None) -> Tuple[str, bool]:
+        return True
+
+    def truncate_output(self, output: str) -> Tuple[str, bool]:
         """
-        Truncates tool output if it exceeds max_output_chars so large outputs
-        do not overflow the LLM context window. Full output is preserved in the evidence store.
+        Truncate output to max_output_chars for context window protection.
+        Returns (truncated_output, was_truncated).
         """
-        if not raw_output or len(raw_output) <= self.max_output_chars:
-            return raw_output, False
+        if len(output) <= self.policy.max_output_chars:
+            return output, False
 
-        kept_length = self.max_output_chars - 300
-        truncated_text = raw_output[:kept_length]
+        truncated = output[:self.policy.max_output_chars]
+        truncated += f"\n\n[TRUNCATED: Output exceeded {self.policy.max_output_chars} chars. Full artifact saved in Evidence Store.]"
+        return truncated, True
 
-        ref_note = f"in Evidence Store artifact: '{artifact_path}'" if artifact_path else "in the local Evidence Store"
-        truncation_footer = (
-            f"\n\n[... TRUNCATED: Output exceeded safety limit of {self.max_output_chars} characters. "
-            f"Original size: {len(raw_output)} characters. Full raw output is safely preserved {ref_note}.]"
-        )
+    async def execute_with_timeout(self, coro, timeout: Optional[int] = None) -> Any:
+        """Execute a coroutine with timeout enforcement."""
+        timeout = timeout or self.policy.timeout_seconds
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"Tool execution exceeded {timeout}s timeout")
 
-        return truncated_text + truncation_footer, True
+    def get_policy_dict(self) -> Dict[str, Any]:
+        """Return policy as dictionary for API responses."""
+        return {
+            "policy_name": "Host Defense & Assessment Scope Policy",
+            "scope": {
+                "allowed_domains": self.policy.allowed_domains,
+                "allowed_cidrs": [str(n) for n in self.policy.allowed_cidrs],
+                "allowed_paths": [str(p) for p in self.policy.allowed_paths]
+            },
+            "execution_limits": {
+                "timeout_seconds": self.policy.timeout_seconds,
+                "max_output_chars": self.policy.max_output_chars
+            },
+            "human_in_the_loop": {
+                "sensitive_tools": self.policy.sensitive_tools
+            }
+        }
+
+
+# Convenience function for quick policy loading
+def load_guardrails(policy_path: str = "config/policy.json", auto_approve: bool = False) -> GuardrailsMiddleware:
+    return GuardrailsMiddleware(policy_path, auto_approve)

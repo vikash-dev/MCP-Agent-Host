@@ -2,8 +2,7 @@
 AI Orchestrator & MCP Agent Host
 --------------------------------
 Coordinates user interaction, dynamic model selection, MCP tool invocation,
-policy & scope enforcement, human-in-the-loop approvals, evidence persistence,
-and grounded report generation.
+evidence persistence, and grounded report generation.
 """
 
 import os
@@ -19,15 +18,10 @@ from rich.panel import Panel
 from rich.markdown import Markdown
 
 from core.evidence_store import EvidenceStore
-from core.guardrails import (
-    GuardrailsMiddleware,
-    PolicyViolationError,
-    ScopeViolationError,
-    HITLRejectionError
-)
 from core.mcp_manager import MCPManager
 from core.llm_provider import ModelSwitcher, LLMResponse, ToolCall
 from core.reporter import ReportGenerator
+from core.guardrails import GuardrailsMiddleware, ScopeViolationError, HITLRejectionError
 
 
 class AgentHost:
@@ -39,12 +33,13 @@ class AgentHost:
         self,
         config_dir: str = "config",
         active_model: Optional[str] = None,
-        auto_approve: bool = False,
-        session_id: Optional[str] = None
+        session_id: Optional[str] = None,
+        auto_approve: bool = False
     ):
         self.config_dir = os.path.abspath(config_dir)
         self.console = Console()
         self.session_id = session_id or f"session_{datetime_slug()}"
+        self.auto_approve = auto_approve
 
         # 1. Initialize Evidence Store & Reporter
         self.evidence_store = EvidenceStore(
@@ -53,29 +48,29 @@ class AgentHost:
         )
         self.reporter = ReportGenerator(self.evidence_store)
 
-        # 2. Initialize Policy & Guardrails Middleware
-        policy_path = os.path.join(self.config_dir, "policy.json")
-        self.guardrails = GuardrailsMiddleware(
-            policy_path=policy_path,
-            auto_approve=auto_approve
-        )
-
-        # 3. Initialize Plug-and-Play MCP Registry Manager
+        # 2. Initialize Plug-and-Play MCP Registry Manager
         servers_config_path = os.path.join(self.config_dir, "mcp_servers.json")
         self.mcp_manager = MCPManager(config_path=servers_config_path)
 
-        # 4. Initialize Dynamic Model Switcher
+        # 3. Initialize Dynamic Model Switcher
         models_config_path = os.path.join(self.config_dir, "models.json")
         self.model_switcher = ModelSwitcher(config_path=models_config_path)
         if active_model:
             self.model_switcher.switch_model(active_model)
+
+        # 4. Initialize Guardrails Middleware
+        policy_config_path = os.path.join(self.config_dir, "policy.json")
+        self.guardrails = GuardrailsMiddleware(
+            policy_path=policy_config_path,
+            auto_approve=auto_approve
+        )
 
         # 5. Session State
         self.messages: List[Dict[str, Any]] = []
         self.evidence_store.start_session(
             session_id=self.session_id,
             model_name=self.model_switcher.active_model_name,
-            target_scope=self.guardrails.allowed_domains
+            target_scope=[]
         )
 
     async def initialize(self) -> None:
@@ -85,7 +80,7 @@ class AgentHost:
     async def run_turn(self, user_input: str, max_iterations: int = 5) -> str:
         """
         Executes a multi-step agent reasoning & tool-execution turn.
-        User Input -> LLM -> Tool Calls -> Guardrails -> MCP Execution -> Evidence Log -> LLM Synthesis.
+        User Input -> LLM -> Tool Calls -> MCP Execution -> Evidence Log -> LLM Synthesis.
         """
         self.messages.append({"role": "user", "content": user_input})
 
@@ -134,13 +129,13 @@ class AgentHost:
             }
             self.messages.append(assistant_msg)
 
-            # Execute tool calls sequentially through Guardrails & MCP Manager
+            # Execute tool calls sequentially through MCP Manager
             for tc in response.tool_calls:
                 self.console.print(
                     f"\n[cyan]⚙️  LLM Tool Call:[/cyan] [bold]{tc.name}[/bold] -> [dim]{json.dumps(tc.arguments)}[/dim]"
                 )
 
-                tool_result, status, err = await self._execute_tool_with_guardrails(tc.name, tc.arguments)
+                tool_result, status, err = await self._execute_tool(tc.name, tc.arguments)
 
                 # Append tool response message
                 self.messages.append({
@@ -152,63 +147,68 @@ class AgentHost:
 
         return final_response_text
 
-    async def _execute_tool_with_guardrails(
+    async def _execute_tool(
         self,
         tool_name: str,
         arguments: Dict[str, Any]
     ) -> Tuple[str, str, Optional[str]]:
         """
-        Executes a single tool call with scope validation, HITL checks, timeout,
-        evidence persistence, and context truncation.
+        Executes a single MCP tool call directly and persists evidence.
+        Enforces guardrails: scope checking, HITL approval, timeout, output truncation.
         """
         server_cfg = self.mcp_manager.get_server_config_for_tool(tool_name)
         server_name = server_cfg.get("name", "unknown_server")
         start_time = time.perf_counter()
 
-        # 1. Scope Allowlist Verification
+        # 1. Scope Checking - validate arguments against policy
         try:
-            self.guardrails.validate_scope(tool_name, arguments)
+            self.guardrails.check_tool_arguments(tool_name, arguments)
         except ScopeViolationError as e:
             exec_time = (time.perf_counter() - start_time) * 1000
-            err_text = f"Policy Scope Violation: {str(e)}"
-            self.console.print(f"[bold red]⛔ {err_text}[/bold red]")
+            err_msg = f"Scope violation: {str(e)}"
+            raw_result = {"error": err_msg}
             self.evidence_store.log_tool_invocation(
                 session_id=self.session_id,
                 server_name=server_name,
                 tool_name=tool_name,
                 arguments=arguments,
-                raw_output={"error": err_text},
+                raw_output=raw_result,
                 status="REJECTED_SCOPE",
                 execution_time_ms=exec_time,
-                error_message=err_text
+                error_message=err_msg
             )
-            return json.dumps({"status": "REJECTED_SCOPE", "message": err_text}), "REJECTED_SCOPE", err_text
+            self.console.print(f"[bold red]🛡️  Scope Violation:[/bold red] {err_msg}")
+            return json.dumps(raw_result), "REJECTED_SCOPE", err_msg
 
-        # 2. Human-in-the-Loop (HITL) Operator Confirmation
-        try:
-            self.guardrails.check_hitl_approval(tool_name, arguments, server_cfg)
-        except HITLRejectionError as e:
-            exec_time = (time.perf_counter() - start_time) * 1000
-            err_text = f"HITL Operator Rejection: {str(e)}"
-            self.console.print(f"[bold yellow]✋ {err_text}[/bold yellow]")
-            self.evidence_store.log_tool_invocation(
-                session_id=self.session_id,
-                server_name=server_name,
-                tool_name=tool_name,
-                arguments=arguments,
-                raw_output={"error": err_text},
-                status="REJECTED_HITL",
-                execution_time_ms=exec_time,
-                error_message=err_text
-            )
-            return json.dumps({"status": "REJECTED_HITL", "message": err_text}), "REJECTED_HITL", err_text
+        # 2. HITL Approval - check if tool requires operator confirmation
+        if self.guardrails.requires_hitl_approval(tool_name):
+            try:
+                await self.guardrails.request_hitl_approval(tool_name, server_name, arguments)
+            except HITLRejectionError as e:
+                exec_time = (time.perf_counter() - start_time) * 1000
+                err_msg = str(e)
+                raw_result = {"error": err_msg}
+                self.evidence_store.log_tool_invocation(
+                    session_id=self.session_id,
+                    server_name=server_name,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    raw_output=raw_result,
+                    status="REJECTED_HITL",
+                    execution_time_ms=exec_time,
+                    error_message=err_msg
+                )
+                self.console.print(f"[bold yellow]👤 HITL Rejected:[/bold yellow] {err_msg}")
+                return json.dumps(raw_result), "REJECTED_HITL", err_msg
 
-        # 3. Execution with Timeout Enforcement
-        timeout = self.guardrails.timeout_seconds
+        self.console.print(
+            f"\n[cyan]⚙️  LLM Tool Call:[/cyan] [bold]{tool_name}[/bold] -> [dim]{json.dumps(arguments)}[/dim]"
+        )
+
+        # 3. Execute with timeout enforcement
         try:
-            raw_result = await asyncio.wait_for(
-                self.mcp_manager.call_tool(tool_name, arguments, timeout=timeout),
-                timeout=timeout + 2.0
+            raw_result = await self.guardrails.execute_with_timeout(
+                self.mcp_manager.call_tool(tool_name, arguments)
             )
             exec_time = (time.perf_counter() - start_time) * 1000
             status = "SUCCESS"
@@ -216,7 +216,7 @@ class AgentHost:
         except asyncio.TimeoutError:
             exec_time = (time.perf_counter() - start_time) * 1000
             status = "TIMEOUT"
-            err_msg = f"Tool execution timed out after {timeout} seconds."
+            err_msg = f"Tool execution timed out after {self.guardrails.policy.timeout_seconds}s."
             raw_result = {"error": err_msg}
             self.console.print(f"[bold red]⏱️  {err_msg}[/bold red]")
         except Exception as e:
@@ -226,9 +226,14 @@ class AgentHost:
             raw_result = {"error": err_msg}
             self.console.print(f"[bold red]❌ Tool execution failed: {err_msg}[/bold red]")
 
-        # 4. Evidence Persistence
+        # 4. Output Truncation for context window protection
         raw_str = raw_result if isinstance(raw_result, str) else json.dumps(raw_result, indent=2)
-        inv_record = self.evidence_store.log_tool_invocation(
+        truncated_output, was_truncated = self.guardrails.truncate_output(raw_str)
+        if was_truncated:
+            self.console.print(f"[dim]✂️  Output truncated to {self.guardrails.policy.max_output_chars} chars (full artifact saved)[/dim]")
+
+        # Evidence Persistence
+        self.evidence_store.log_tool_invocation(
             session_id=self.session_id,
             server_name=server_name,
             tool_name=tool_name,
@@ -236,16 +241,11 @@ class AgentHost:
             raw_output=raw_result,
             status=status,
             execution_time_ms=exec_time,
+            truncated_output=truncated_output if was_truncated else None,
             error_message=err_msg
         )
 
-        # 5. Output Truncation for LLM Context Window
-        artifact_path = inv_record.get("artifact_path")
-        safe_output_str, was_truncated = self.guardrails.truncate_output(raw_str, artifact_path=artifact_path)
-        if was_truncated:
-            self.console.print(f"[dim yellow]✂️  Output truncated for LLM context (preserved in {os.path.basename(artifact_path)})[/dim yellow]")
-
-        return safe_output_str, status, err_msg
+        return truncated_output, status, err_msg
 
     # =========================================================================
     # REPL Interactive Shell & Slash Commands
@@ -298,8 +298,6 @@ class AgentHost:
                             self.console.print("[dim]Usage: /server enable <name> | /server disable <name>[/dim]")
                     elif cmd == "/tools":
                         self._display_tools_table()
-                    elif cmd == "/policy":
-                        self._display_policy()
                     elif cmd == "/report":
                         reports = self.reporter.compile_reports(self.session_id)
                         self.console.print(f"\n[bold green]📄 Reports Generated for Session {self.session_id}:[/bold green]")
@@ -349,7 +347,6 @@ class AgentHost:
         help_table.add_row("/server enable <name>", "Plug in and connect an MCP server dynamically")
         help_table.add_row("/server disable <name>", "Unplug and disconnect an MCP server dynamically")
         help_table.add_row("/tools", "List all discovered tools across connected MCP servers")
-        help_table.add_row("/policy", "Display active target scope allowlists and safety limits")
         help_table.add_row("/report", "Compile Markdown and HTML security assessment reports")
         help_table.add_row("/clear", "Clear session conversation messages")
         help_table.add_row("/exit, /quit", "Gracefully terminate the agent host")
@@ -373,15 +370,13 @@ class AgentHost:
         table.add_column("Enabled", style="magenta")
         table.add_column("Connected", style="green")
         table.add_column("Tools Discovered", style="yellow")
-        table.add_column("HITL Required", style="red")
         for s in self.mcp_manager.list_servers():
             table.add_row(
                 s["name"],
                 s["transport"],
                 "Yes" if s["enabled"] else "No",
                 "Connected" if s["connected"] else "Disconnected",
-                str(s["tool_count"]),
-                "Yes" if s["requires_approval"] else "No"
+                str(s["tool_count"])
             )
         self.console.print(table)
 
@@ -393,21 +388,6 @@ class AgentHost:
         for t in self.mcp_manager.get_all_tools():
             table.add_row(t.get("name", ""), t.get("server_name", ""), t.get("description", ""))
         self.console.print(table)
-
-    def _display_policy(self) -> None:
-        self.console.print(Panel(
-            f"[bold]Active Target Scope Allowlist:[/bold]\n"
-            f"  - Allowed Domains: {self.guardrails.allowed_domains}\n"
-            f"  - Allowed CIDRs:   {self.guardrails.allowed_cidrs}\n"
-            f"  - Allowed Paths:   {self.guardrails.allowed_paths}\n\n"
-            f"[bold]Execution Limits:[/bold]\n"
-            f"  - Timeout Seconds: {self.guardrails.timeout_seconds}s\n"
-            f"  - Max Output Chars: {self.guardrails.max_output_chars} chars\n\n"
-            f"[bold]Human-in-the-Loop (HITL) Sensitive Tools:[/bold]\n"
-            f"  - {self.guardrails.sensitive_tools}",
-            title="Policy & Scope Guardrails",
-            border_style="yellow"
-        ))
 
     async def shutdown(self) -> None:
         """Terminates MCP servers and updates session status in Evidence Store."""

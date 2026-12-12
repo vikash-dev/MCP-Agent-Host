@@ -1,15 +1,22 @@
 {
   "policy_name": "Host Defense & Assessment Scope Policy",
-  "version": "1.0.0",
   "scope": {
     "allowed_domains": [
-      "trackurja.com"
+      "example.com",
+      "test.corp",
+      "localhost",
+      "127.0.0.1",
+      "*.example.com"
     ],
     "allowed_cidrs": [
-      "10.0.0.0/8"
+      "10.0.0.0/8",
+      "192.168.1.0/24"
     ],
     "allowed_paths": [
-      "./sample_data"
+      "./logs",
+      "./artifacts",
+      "./sample_data",
+      "./runs"
     ]
   },
   "execution_limits": {
@@ -17,7 +24,6 @@
     "max_output_chars": 5000
   },
   "human_in_the_loop": {
-    "default_requires_approval": false,
     "sensitive_tools": [
       "inspect_tls_cert"
     ]

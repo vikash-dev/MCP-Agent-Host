@@ -68,7 +68,7 @@
             <div class="flex items-center space-x-2 bg-darkbg border border-darkborder px-3 py-1.5 rounded-lg">
                 <i class="fa-solid fa-microchip text-cyan-400 text-sm"></i>
                 <span class="text-xs text-slate-400">Model:</span>
-                <select id="quick-model-select" onchange="switchModel(this.value)" class="bg-transparent text-sm text-cyan-300 font-medium focus:outline-none cursor-pointer">
+                <select id="quick-model-select" onchange="switchModel(this.value)" class="bg-transparent text-sm text-slate-100 font-medium focus:outline-none cursor-pointer">
                     <!-- Populated dynamically -->
                 </select>
             </div>
@@ -200,7 +200,21 @@
 
                 <!-- Chat Input Dock -->
                 <div class="bg-darkcard border-t border-darkborder p-4 shrink-0">
+                    <div id="pdf-chip" class="hidden max-w-4xl mx-auto mb-2 flex items-center justify-between bg-darkbg border border-darkborder rounded-lg px-3 py-1.5 text-xs text-slate-300">
+                        <span class="flex items-center space-x-2 truncate">
+                            <i class="fa-solid fa-file-pdf text-red-400"></i>
+                            <span id="pdf-chip-name" class="truncate"></span>
+                            <span id="pdf-chip-meta" class="text-slate-500"></span>
+                        </span>
+                        <button type="button" onclick="clearPdfAttachment()" title="Remove attachment" class="text-slate-500 hover:text-red-400 ml-2">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
                     <form onsubmit="sendMessage(event)" class="max-w-4xl mx-auto flex items-center space-x-3">
+                        <input type="file" id="pdf-input" accept="application/pdf,.pdf" class="hidden" onchange="onPdfSelected(event)">
+                        <button type="button" onclick="document.getElementById('pdf-input').click()" title="Attach a PDF" class="bg-darkbg border border-darkborder hover:border-cyan-500 text-slate-400 hover:text-cyan-400 px-3 py-3 rounded-xl text-sm transition">
+                            <i class="fa-solid fa-paperclip"></i>
+                        </button>
                         <div class="relative flex-1">
                             <input type="text" id="chat-input" placeholder="Enter target query or security assessment goal (e.g., 'Inspect security headers for https://example.com')..." class="w-full bg-darkbg border border-darkborder rounded-xl px-4 py-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500 transition shadow-inner">
                         </div>
@@ -541,6 +555,10 @@
                     opt.value = m.key;
                     opt.innerText = m.key;
                     opt.selected = m.is_active;
+                    // Keep the open dropdown list readable on a dark background
+                    opt.className = "bg-slate-900 text-slate-100";
+                    opt.style.backgroundColor = "#0f172a";
+                    opt.style.color = "#e2e8f0";
                     select.appendChild(opt);
 
                     // Update models tab grid
@@ -558,7 +576,10 @@
                         <p class="text-xs text-slate-400 line-clamp-2">${m.description || 'General reasoning LLM profile.'}</p>
                         <div class="pt-2 border-t border-darkborder/70 flex items-center justify-between">
                             <span class="text-[11px] text-slate-500 font-mono">Model: ${m.model_name}</span>
-                            ${!isCur ? `<button onclick="switchModel('${m.key}')" class="text-xs bg-cyan-600/20 hover:bg-cyan-600 hover:text-white text-cyan-400 border border-cyan-500/40 px-3 py-1 rounded-lg transition font-medium">Select Model</button>` : '<span class="text-xs text-emerald-400 font-medium">In Use</span>'}
+                            <div class="flex items-center space-x-2">
+                                ${!isCur ? `<button onclick="switchModel('${m.key}')" class="text-xs bg-cyan-600/20 hover:bg-cyan-600 hover:text-white text-cyan-400 border border-cyan-500/40 px-3 py-1 rounded-lg transition font-medium">Select Model</button>` : '<span class="text-xs text-emerald-400 font-medium">In Use</span>'}
+                                ${!isCur ? `<button onclick="deleteModel('${m.key}')" class="text-xs bg-red-600/20 hover:bg-red-600 hover:text-white text-red-400 border border-red-500/40 px-3 py-1 rounded-lg transition font-medium" title="Remove this model from config/models.json">Delete</button>` : ''}
+                            </div>
                         </div>
                     `;
                     grid.appendChild(card);
@@ -579,9 +600,27 @@
                 if (data.status === "SUCCESS") {
                     await loadModels();
                     appendSystemMessage(`✔ Switched active reasoning model to **${modelKey}** (MCP server connections preserved).`);
+                } else {
+                    alert("Failed to switch model: " + (data.detail || "unknown error"));
                 }
             } catch (e) {
                 alert("Failed to switch model: " + e);
+            }
+        }
+
+        async function deleteModel(modelKey) {
+            if (!confirm(`Remove model '${modelKey}' from config/models.json?`)) return;
+            try {
+                const res = await fetch(`/api/models/${modelKey}`, { method: "DELETE" });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert(data.detail || "Failed to remove model.");
+                    return;
+                }
+                await loadModels();
+                appendSystemMessage(`🗑️ Removed model **${modelKey}** from the registry.`);
+            } catch (e) {
+                alert("Failed to remove model: " + e);
             }
         }
 
@@ -893,14 +932,21 @@
         async function sendMessage(e) {
             e.preventDefault();
             const input = document.getElementById("chat-input");
-            const query = input.value.trim();
-            if (!query) return;
+            const typed = input.value.trim();
+            if (!typed && !pendingPdf) return;
+
+            const query = typed || "Summarize the attached PDF.";
+            const attachment = pendingPdf;
+            const payload = attachment
+                ? `${query}\n\n--- Attached PDF: ${attachment.filename} ---\n${attachment.text}`
+                : query;
 
             input.value = "";
+            clearPdfAttachment();
             const autoApprove = document.getElementById("auto-approve-toggle").checked;
 
             // Append User Message
-            appendUserMessage(query);
+            appendUserMessage(query, attachment);
 
             // Show Typing Indicator
             const loaderId = appendThinkingIndicator();
@@ -910,7 +956,7 @@
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
-                        message: query,
+                        message: payload,
                         auto_approve: autoApprove,
                         session_id: currentSessionId
                     })
@@ -940,12 +986,16 @@
             }
         }
 
-        function appendUserMessage(text) {
+        function appendUserMessage(text, attachment) {
             const stream = document.getElementById("chat-messages");
             const div = document.createElement("div");
             div.className = "flex justify-end max-w-4xl mx-auto";
+            const pdfLine = attachment
+                ? `<div class="flex items-center space-x-1.5 text-[11px] text-cyan-100/80 mb-1"><i class="fa-solid fa-file-pdf"></i><span>${escapeHtml(attachment.filename)}</span></div>`
+                : "";
             div.innerHTML = `
                 <div class="bg-cyan-600 text-white px-4 py-2.5 rounded-2xl rounded-tr-none text-sm shadow-md max-w-[80%]">
+                    ${pdfLine}
                     ${escapeHtml(text)}
                 </div>
             `;
@@ -957,16 +1007,102 @@
             const stream = document.getElementById("chat-messages");
             const div = document.createElement("div");
             div.className = "flex justify-start max-w-4xl mx-auto space-x-3";
+            const msgId = "agent-msg-" + (++agentMsgSeq);
+            agentMessageStore[msgId] = markdownText;
             div.innerHTML = `
                 <div class="w-8 h-8 rounded-lg bg-gradient-to-tr from-cyan-600 to-emerald-500 flex items-center justify-center text-white shrink-0 shadow">
                     <i class="fa-solid fa-robot text-xs"></i>
                 </div>
-                <div class="bg-darkcard border border-darkborder p-4 rounded-2xl rounded-tl-none text-sm text-slate-200 prose prose-invert max-w-[85%] shadow-md">
+                <div class="relative group bg-darkcard border border-darkborder p-4 rounded-2xl rounded-tl-none text-sm text-slate-200 prose prose-invert max-w-[85%] shadow-md">
+                    <button onclick="copyAgentMessage('${msgId}', this)" title="Copy response" class="absolute top-1.5 right-1.5 z-10 px-2 py-1 rounded-md bg-darkbg/90 border border-darkborder text-slate-400 hover:text-cyan-300 hover:border-cyan-700 opacity-0 group-hover:opacity-100 transition">
+                        <i class="fa-regular fa-copy"></i>
+                    </button>
                     ${marked.parse(markdownText)}
                 </div>
             `;
             stream.appendChild(div);
             stream.scrollTop = stream.scrollHeight;
+        }
+
+        // ====================================================================
+        // Copy Response
+        // ====================================================================
+        const agentMessageStore = {};
+        let agentMsgSeq = 0;
+
+        function copyAgentMessage(msgId, btn) {
+            const text = agentMessageStore[msgId] || "";
+            const done = () => {
+                const old = btn.innerHTML;
+                btn.innerHTML = '<i class="fa-solid fa-check text-emerald-400"></i>';
+                setTimeout(() => { btn.innerHTML = old; }, 1200);
+            };
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+            } else {
+                fallbackCopy(text, done);
+            }
+        }
+
+        function fallbackCopy(text, done) {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand("copy"); done(); } catch (e) { alert("Copy failed: " + e); }
+            ta.remove();
+        }
+
+        // ====================================================================
+        // PDF Import
+        // ====================================================================
+        let pendingPdf = null;
+
+        async function onPdfSelected(e) {
+            const file = e.target.files && e.target.files[0];
+            e.target.value = "";
+            if (!file) return;
+            if (!file.name.toLowerCase().endsWith(".pdf")) {
+                alert("Please select a PDF file.");
+                return;
+            }
+            try {
+                const base64 = await fileToBase64(file);
+                const res = await fetch("/api/pdf/extract", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ filename: file.name, data: base64 })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert(data.detail || "Could not read this PDF.");
+                    return;
+                }
+                pendingPdf = { filename: data.filename, text: data.text };
+                document.getElementById("pdf-chip-name").textContent = data.filename;
+                document.getElementById("pdf-chip-meta").textContent =
+                    `${data.pages} page(s), ${data.chars} chars${data.truncated ? " (shortened)" : ""}`;
+                document.getElementById("pdf-chip").classList.remove("hidden");
+            } catch (err) {
+                alert("PDF import failed: " + err.message);
+            }
+        }
+
+        function clearPdfAttachment() {
+            pendingPdf = null;
+            const chip = document.getElementById("pdf-chip");
+            if (chip) chip.classList.add("hidden");
+        }
+
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result).split(",")[1]);
+                reader.onerror = () => reject(new Error("Could not read the file."));
+                reader.readAsDataURL(file);
+            });
         }
 
         function appendToolCard(inv) {
